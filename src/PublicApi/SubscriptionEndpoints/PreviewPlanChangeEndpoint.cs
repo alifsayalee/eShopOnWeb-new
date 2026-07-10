@@ -62,9 +62,13 @@ public class PreviewPlanChangeEndpoint : IEndpoint<IResult, PreviewPlanChangeReq
         {
             return Results.BadRequest(ex.Message);
         }
-        catch (Exception ex) when (ex is InvalidSubscriptionStateException or BillingProviderException)
+        catch (InvalidSubscriptionStateException ex)
         {
             return Results.UnprocessableEntity(ex.Message);
+        }
+        catch (BillingProviderException ex)
+        {
+            return BillingErrorResult.From(ex);
         }
     }
 }

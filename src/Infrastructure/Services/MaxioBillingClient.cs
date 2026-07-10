@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using MaxioAdvancedBilling;
@@ -23,10 +24,17 @@ namespace Microsoft.eShopWeb.Infrastructure.Services;
 /// provider-agnostic <see cref="IBillingClient"/> using the <c>AsadAli.AdvancedBilling.Sdk</c> NuGet
 /// package's <see cref="MaxioAdvancedBillingClient"/>, mapping every SDK response to the ApplicationCore
 /// DTOs and every SDK error to <see cref="BillingProviderException"/> (or <see cref="SubscriptionNotFoundException"/>
-/// for a 404 on a known subscription id).
+/// for a 404 on a known subscription id) -- carrying Maxio's real HTTP status code through wherever the
+/// SDK exposes one, so callers can distinguish a client/input fault from a genuine upstream server fault
+/// instead of collapsing every provider failure into one generic status.
 /// </summary>
 public class MaxioBillingClient : IBillingClient
 {
+    // ErrorListResponse1 / SingleErrorResponse1 / CustomerErrorResponse1 are the SDK's typed bodies for
+    // validation/business-rule rejections -- per the SDK's own error-model design each of these is
+    // associated with exactly one status (422), never surfaced as a literal field on the typed body itself.
+    private const HttpStatusCode ValidationStatus = HttpStatusCode.UnprocessableEntity;
+
     private readonly MaxioAdvancedBillingClient _client;
     private readonly MaxioSettings _settings;
 
@@ -58,18 +66,30 @@ public class MaxioBillingClient : IBillingClient
         {
             if (ex.Error.TryGetString(out var message))
             {
-                throw new BillingProviderException($"Could not list plans for family '{_settings.ProductFamilyHandle}': {message}", ex);
+                throw new BillingProviderException($"Could not list plans for family '{_settings.ProductFamilyHandle}': {message}", null, ex);
             }
             if (ex.Error.TryGetRawError(out var raw))
             {
-                throw new BillingProviderException($"Could not list plans for family '{_settings.ProductFamilyHandle}': {DescribeRawError(raw)}", ex);
+                throw new BillingProviderException($"Could not list plans for family '{_settings.ProductFamilyHandle}': {DescribeRawError(raw)}", raw.StatusCode, ex);
             }
-            throw new BillingProviderException($"Could not list plans for family '{_settings.ProductFamilyHandle}'.", ex);
+            throw new BillingProviderException($"Could not list plans for family '{_settings.ProductFamilyHandle}'.", null, ex);
         }
     }
 
     public async Task<BillingCustomer> EnsureCustomerAsync(string reference, string email, string firstName, string lastName, CancellationToken ct = default)
     {
+        // Reject before any call reaches the billing provider -- these are the two fields Maxio's own
+        // customer-creation contract treats as mandatory (see the CreateCustomer model), so there is no
+        // legitimate request to send without them.
+        if (string.IsNullOrWhiteSpace(reference))
+        {
+            throw new BillingProviderException("Could not create billing customer: a customer reference is required.", HttpStatusCode.BadRequest);
+        }
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            throw new BillingProviderException("Could not create billing customer: a customer email is required.", HttpStatusCode.BadRequest);
+        }
+
         var existing = await FindCustomerByReferenceAsync(reference, ct);
         if (existing is not null)
         {
@@ -95,15 +115,18 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<CreateCustomerError> ex)
         {
-            if (ex.Error.TryGetCustomerErrorResponse1(out var errorResponse))
-            {
-                throw new BillingProviderException($"Could not create billing customer for '{reference}': {DescribeCustomerErrors(errorResponse)}", ex);
-            }
-            if (ex.Error.TryGetRawError(out var raw))
-            {
-                throw new BillingProviderException($"Could not create billing customer for '{reference}': {DescribeRawError(raw)}", ex);
-            }
-            throw new BillingProviderException($"Could not create billing customer for '{reference}'.", ex);
+            var (message, status) = DescribeCreateCustomerError(ex.Error);
+            throw new BillingProviderException($"Could not create billing customer for '{reference}': {message}", status, ex);
+        }
+        catch (JsonException)
+        {
+            // The SDK eagerly deserializes the 422 body into its narrow CustomerErrorResponse1/Errors
+            // shape while constructing SdkException<CreateCustomerError> itself -- before any of our
+            // own catch clauses or TryGet* calls run -- so a body shaped differently than that (common
+            // for Maxio's real customer-validation errors) surfaces here as a bare JsonException instead
+            // of the expected typed exception. Degrade to a clean validation rejection rather than
+            // letting this escape as an unhandled 500.
+            throw new BillingProviderException($"Could not create billing customer for '{reference}': the provider rejected the request with a validation error.", ValidationStatus);
         }
     }
 
@@ -120,7 +143,7 @@ public class MaxioBillingClient : IBillingClient
             {
                 return null;
             }
-            throw new BillingProviderException($"Could not look up billing customer '{reference}': {DescribeRawError(ex.Error)}", ex);
+            throw new BillingProviderException($"Could not look up billing customer '{reference}': {DescribeRawError(ex.Error)}", ex.Error.StatusCode, ex);
         }
     }
 
@@ -133,7 +156,7 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<RawError> ex)
         {
-            throw new BillingProviderException($"Could not list subscriptions for customer {customerId}: {DescribeRawError(ex.Error)}", ex);
+            throw new BillingProviderException($"Could not list subscriptions for customer {customerId}: {DescribeRawError(ex.Error)}", ex.Error.StatusCode, ex);
         }
     }
 
@@ -162,8 +185,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<CreateSubscriptionError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not enroll '{customerReference}' in plan '{productHandle}': {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not enroll '{customerReference}' in plan '{productHandle}': {message}", status, ex);
         }
     }
 
@@ -180,7 +203,7 @@ public class MaxioBillingClient : IBillingClient
             {
                 throw new SubscriptionNotFoundException(subscriptionId);
             }
-            throw new BillingProviderException($"Could not read subscription {subscriptionId}: {DescribeRawError(ex.Error)}", ex);
+            throw new BillingProviderException($"Could not read subscription {subscriptionId}: {DescribeRawError(ex.Error)}", ex.Error.StatusCode, ex);
         }
     }
 
@@ -219,8 +242,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<CreateUsageError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not record usage on subscription {subscriptionId}: {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not record usage on subscription {subscriptionId}: {message}", status, ex);
         }
     }
 
@@ -238,13 +261,13 @@ public class MaxioBillingClient : IBillingClient
         {
             if (ex.Error.TryGetNoContent(out var noContent))
             {
-                throw new BillingProviderException($"Component '{componentHandle}' is not on subscription {subscriptionId}: {DescribeRawError(noContent)}", ex);
+                throw new BillingProviderException($"Component '{componentHandle}' is not on subscription {subscriptionId}: {DescribeRawError(noContent)}", noContent.StatusCode, ex);
             }
             if (ex.Error.TryGetRawError(out var raw))
             {
-                throw new BillingProviderException($"Could not read usage balance for subscription {subscriptionId}: {DescribeRawError(raw)}", ex);
+                throw new BillingProviderException($"Could not read usage balance for subscription {subscriptionId}: {DescribeRawError(raw)}", raw.StatusCode, ex);
             }
-            throw new BillingProviderException($"Could not read usage balance for subscription {subscriptionId}.", ex);
+            throw new BillingProviderException($"Could not read usage balance for subscription {subscriptionId}.", null, ex);
         }
     }
 
@@ -279,8 +302,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<PreviewSubscriptionProductMigrationError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not preview plan change for subscription {subscriptionId}: {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not preview plan change for subscription {subscriptionId}: {message}", status, ex);
         }
     }
 
@@ -303,8 +326,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<MigrateSubscriptionProductError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not migrate subscription {subscriptionId} to '{targetProductHandle}': {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not migrate subscription {subscriptionId} to '{targetProductHandle}': {message}", status, ex);
         }
     }
 
@@ -328,8 +351,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<UpdateSubscriptionError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not schedule a plan change for subscription {subscriptionId} to '{targetProductHandle}': {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not schedule a plan change for subscription {subscriptionId} to '{targetProductHandle}': {message}", status, ex);
         }
     }
 
@@ -342,8 +365,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<PauseSubscriptionError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not pause subscription {subscriptionId}: {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not pause subscription {subscriptionId}: {message}", status, ex);
         }
     }
 
@@ -356,8 +379,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<ResumeSubscriptionError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not resume subscription {subscriptionId}: {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not resume subscription {subscriptionId}: {message}", status, ex);
         }
     }
 
@@ -381,10 +404,10 @@ public class MaxioBillingClient : IBillingClient
             {
                 if (ex.Error.TryGetNoContent(out var noContent))
                 {
-                    throw new BillingProviderException($"Could not schedule end-of-period cancellation for subscription {subscriptionId}: {DescribeRawError(noContent)}", ex);
+                    throw new BillingProviderException($"Could not schedule end-of-period cancellation for subscription {subscriptionId}: {DescribeRawError(noContent)}", noContent.StatusCode, ex);
                 }
-                throw new BillingProviderException(
-                    $"Could not schedule end-of-period cancellation for subscription {subscriptionId}: {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+                var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+                throw new BillingProviderException($"Could not schedule end-of-period cancellation for subscription {subscriptionId}: {message}", status, ex);
             }
 
             // InitiateDelayedCancellation returns only a confirmation message; re-read the subscription
@@ -401,17 +424,17 @@ public class MaxioBillingClient : IBillingClient
         {
             if (ex.Error.TryGetNoContent(out var noContent))
             {
-                throw new BillingProviderException($"Could not cancel subscription {subscriptionId}: {DescribeRawError(noContent)}", ex);
+                throw new BillingProviderException($"Could not cancel subscription {subscriptionId}: {DescribeRawError(noContent)}", noContent.StatusCode, ex);
             }
             if (ex.Error.TryGetCancelSubscriptionErrorResponse(out var errorResponse))
             {
-                throw new BillingProviderException($"Could not cancel subscription {subscriptionId}: {DescribeCancelError(errorResponse)}", ex);
+                throw new BillingProviderException($"Could not cancel subscription {subscriptionId}: {DescribeCancelError(errorResponse)}", ValidationStatus, ex);
             }
             if (ex.Error.TryGetRawError(out var raw))
             {
-                throw new BillingProviderException($"Could not cancel subscription {subscriptionId}: {DescribeRawError(raw)}", ex);
+                throw new BillingProviderException($"Could not cancel subscription {subscriptionId}: {DescribeRawError(raw)}", raw.StatusCode, ex);
             }
-            throw new BillingProviderException($"Could not cancel subscription {subscriptionId}.", ex);
+            throw new BillingProviderException($"Could not cancel subscription {subscriptionId}.", null, ex);
         }
     }
 
@@ -424,8 +447,8 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<ReactivateSubscriptionError> ex)
         {
-            throw new BillingProviderException(
-                $"Could not reactivate subscription {subscriptionId}: {DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError)}", ex);
+            var (message, status) = DescribeErrorListOrRaw(ex.Error.TryGetErrorListResponse1, ex.Error.TryGetRawError);
+            throw new BillingProviderException($"Could not reactivate subscription {subscriptionId}: {message}", status, ex);
         }
     }
 
@@ -444,7 +467,7 @@ public class MaxioBillingClient : IBillingClient
         }
         catch (SdkException<RawError> ex)
         {
-            throw new BillingProviderException($"Component '{componentHandle}' does not resolve: {DescribeRawError(ex.Error)}", ex);
+            throw new BillingProviderException($"Component '{componentHandle}' does not resolve: {DescribeRawError(ex.Error)}", ex.Error.StatusCode, ex);
         }
     }
 
@@ -491,6 +514,28 @@ public class MaxioBillingClient : IBillingClient
         return fallback;
     }
 
+    /// <summary>
+    /// Reads a <see cref="CreateCustomerError"/> whose typed body was already parsed successfully by the
+    /// SDK (a shape the SDK's narrow <c>CustomerErrorResponse1</c>/<c>Errors</c> model couldn't parse
+    /// throws a <see cref="JsonException"/> earlier, while the SDK itself constructs this exception --
+    /// caught around the call site in <see cref="EnsureCustomerAsync"/>, since it happens before this
+    /// method, or any <c>TryGet*</c> call, ever runs).
+    /// </summary>
+    private static (string Message, HttpStatusCode? Status) DescribeCreateCustomerError(CreateCustomerError error)
+    {
+        if (error.TryGetCustomerErrorResponse1(out var errorResponse))
+        {
+            return (DescribeCustomerErrors(errorResponse), ValidationStatus);
+        }
+
+        if (error.TryGetRawError(out var raw))
+        {
+            return (DescribeRawError(raw), raw.StatusCode);
+        }
+
+        return ("the provider rejected the request.", null);
+    }
+
     private static string DescribeCustomerErrors(CustomerErrorResponse1 response)
     {
         var messages = new List<string>();
@@ -506,17 +551,17 @@ public class MaxioBillingClient : IBillingClient
         return "the provider rejected the cancellation.";
     }
 
-    private static string DescribeErrorListOrRaw(TryGetErrorListResponse1 tryGetList, TryGetRaw tryGetRaw)
+    private static (string Message, HttpStatusCode? Status) DescribeErrorListOrRaw(TryGetErrorListResponse1 tryGetList, TryGetRaw tryGetRaw)
     {
         if (tryGetList(out var list))
         {
-            return string.Join("; ", list.Errors);
+            return (string.Join("; ", list.Errors), ValidationStatus);
         }
         if (tryGetRaw(out var raw))
         {
-            return DescribeRawError(raw);
+            return (DescribeRawError(raw), raw.StatusCode);
         }
-        return "the provider returned an error with no further detail.";
+        return ("the provider returned an error with no further detail.", null);
     }
 
     private static string DescribeRawError(RawError raw) => $"HTTP {(int)raw.StatusCode}: {raw.ReadAsString()}";

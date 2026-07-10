@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.eShopWeb.ApplicationCore.Exceptions;
 using Microsoft.eShopWeb.ApplicationCore.Interfaces;
 using Microsoft.eShopWeb.ApplicationCore.Interfaces.Billing;
+using Microsoft.eShopWeb.Web.Features.Subscriptions;
 
 namespace Microsoft.eShopWeb.Web.Pages.Subscriptions;
 
@@ -54,7 +55,7 @@ public class MineModel : PageModel
         catch (Exception ex) when (IsExpectedFailure(ex))
         {
             _logger.LogWarning("RecordUsage failed for subscription {0}: {1}", subscriptionId, ex.Message);
-            ErrorMessage = ex.Message;
+            ErrorMessage = DescribeFailure(ex);
         }
 
         await LoadAsync();
@@ -74,7 +75,7 @@ public class MineModel : PageModel
         catch (Exception ex) when (IsExpectedFailure(ex))
         {
             _logger.LogWarning("PreviewPlanChange failed for subscription {0}: {1}", subscriptionId, ex.Message);
-            ErrorMessage = ex.Message;
+            ErrorMessage = DescribeFailure(ex);
         }
 
         await LoadAsync();
@@ -92,7 +93,7 @@ public class MineModel : PageModel
         catch (Exception ex) when (IsExpectedFailure(ex))
         {
             _logger.LogWarning("CommitPlanChange failed for subscription {0}: {1}", subscriptionId, ex.Message);
-            ErrorMessage = ex.Message;
+            ErrorMessage = DescribeFailure(ex);
         }
 
         await LoadAsync();
@@ -122,7 +123,7 @@ public class MineModel : PageModel
         catch (Exception ex) when (IsExpectedFailure(ex))
         {
             _logger.LogWarning("Lifecycle action failed for subscription {0}: {1}", subscriptionId, ex.Message);
-            ErrorMessage = ex.Message;
+            ErrorMessage = DescribeFailure(ex);
         }
 
         await LoadAsync();
@@ -146,7 +147,7 @@ public class MineModel : PageModel
         catch (BillingProviderException ex)
         {
             _logger.LogWarning("Could not load subscriptions for '{0}': {1}", userName, ex.Message);
-            ErrorMessage ??= "We couldn't load your subscriptions right now. Please try again later.";
+            ErrorMessage ??= BillingErrorMessages.For(ex);
         }
     }
 
@@ -163,4 +164,9 @@ public class MineModel : PageModel
             or SubscriptionNotFoundException
             or ArgumentException
             or ArgumentOutOfRangeException;
+
+    /// <summary>Uses the certified upstream-status-aware message for a billing-provider fault; every
+    /// other expected exception type here already carries a clear, storefront-safe message.</summary>
+    private static string DescribeFailure(Exception ex) =>
+        ex is BillingProviderException billingEx ? BillingErrorMessages.For(billingEx) : ex.Message;
 }

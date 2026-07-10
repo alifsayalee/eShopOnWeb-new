@@ -61,7 +61,7 @@ public class RecordUsageEndpoint : IEndpoint<IResult, RecordUsageRequest, ISubsc
         }
         catch (BillingProviderException ex)
         {
-            return Results.UnprocessableEntity(ex.Message);
+            return BillingErrorResult.From(ex);
         }
     }
 }
