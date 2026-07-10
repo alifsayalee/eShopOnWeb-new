@@ -1,0 +1,17 @@
+using System;
+using Microsoft.eShopWeb.ApplicationCore.Interfaces.Billing;
+
+namespace Microsoft.eShopWeb.PublicApi.SubscriptionEndpoints;
+
+public class CommitPlanChangeResponse : BaseResponse
+{
+    public CommitPlanChangeResponse(Guid correlationId) : base(correlationId)
+    {
+    }
+
+    public CommitPlanChangeResponse()
+    {
+    }
+
+    public BillingSubscription? Subscription { get; set; }
+}

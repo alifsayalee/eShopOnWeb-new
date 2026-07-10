@@ -45,6 +45,13 @@ builder.Services.AddSingleton<IUriComposer>(new UriComposer(catalogSettings));
 builder.Services.AddScoped(typeof(IAppLogger<>), typeof(LoggerAdapter<>));
 builder.Services.AddScoped<ITokenClaimsService, IdentityTokenClaimService>();
 
+Microsoft.eShopWeb.Infrastructure.ConfigureMaxioServices.AddMaxioBillingServices(builder.Configuration, builder.Services);
+
+// MediatR is otherwise unused in this host (PublicApi endpoints call ISubscriptionService directly);
+// it's registered here only so IPublisher resolves for SubscriptionService's best-effort notifications
+// (plan.md §2.5). No handlers live in this assembly -- Publish() with none registered is a no-op.
+builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(typeof(ISubscriptionService).Assembly));
+
 var configSection = builder.Configuration.GetRequiredSection(BaseUrlConfiguration.CONFIG_NAME);
 builder.Services.Configure<BaseUrlConfiguration>(configSection);
 var baseUrlConfig = configSection.Get<BaseUrlConfiguration>();
@@ -84,6 +91,11 @@ builder.Services.AddCors(options =>
 builder.Services.AddControllers();
 builder.Services.AddAutoMapper(typeof(MappingProfile).Assembly);
 builder.Configuration.AddEnvironmentVariables();
+
+// Lets minimal-API JSON bodies use friendly enum names (e.g. "Now"/"AtRenewal", "Immediate"/"EndOfPeriod")
+// instead of raw integers -- needed by the subscription plan-change/lifecycle endpoints' request bodies.
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =>

@@ -1,0 +1,39 @@
+@page
+@model PlansModel
+@{
+    ViewData["Title"] = "Subscription Plans";
+}
+
+<div class="container">
+    <h2>Subscription Plans</h2>
+
+    @if (Model.ErrorMessage is not null)
+    {
+        <div class="alert alert-danger">@Model.ErrorMessage</div>
+    }
+
+    <p><a asp-page="Mine">My subscriptions &raquo;</a></p>
+
+    @if (!Model.Plans.Any())
+    {
+        <p>No plans are available right now.</p>
+    }
+    else
+    {
+        <div class="row">
+            @foreach (var plan in Model.Plans)
+            {
+                <div class="col-md-4">
+                    <div class="card" style="margin-bottom:1rem;border:1px solid #ddd;padding:1rem;">
+                        <h3>@plan.Name</h3>
+                        <p>$@((plan.PriceInCents / 100m).ToString("N2")) / @plan.Interval @(plan.IntervalUnit)(s)</p>
+                        <form method="post" asp-page-handler="Subscribe">
+                            <input type="hidden" name="productHandle" value="@plan.Handle" />
+                            <button type="submit" class="btn btn-primary">Subscribe</button>
+                        </form>
+                    </div>
+                </div>
+            }
+        </div>
+    }
+</div>
