@@ -1,4 +1,5 @@
 ﻿using Ardalis.GuardClauses;
+using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
@@ -7,6 +8,7 @@ using Microsoft.eShopWeb.ApplicationCore.Entities.OrderAggregate;
 using Microsoft.eShopWeb.ApplicationCore.Exceptions;
 using Microsoft.eShopWeb.ApplicationCore.Interfaces;
 using Microsoft.eShopWeb.Infrastructure.Identity;
+using Microsoft.eShopWeb.Web.Features.Subscriptions;
 using Microsoft.eShopWeb.Web.Interfaces;
 
 namespace Microsoft.eShopWeb.Web.Pages.Basket;
@@ -20,18 +22,21 @@ public class CheckoutModel : PageModel
     private string? _username = null;
     private readonly IBasketViewModelService _basketViewModelService;
     private readonly IAppLogger<CheckoutModel> _logger;
+    private readonly IPublisher _publisher;
 
     public CheckoutModel(IBasketService basketService,
         IBasketViewModelService basketViewModelService,
         SignInManager<ApplicationUser> signInManager,
         IOrderService orderService,
-        IAppLogger<CheckoutModel> logger)
+        IAppLogger<CheckoutModel> logger,
+        IPublisher publisher)
     {
         _basketService = basketService;
         _signInManager = signInManager;
         _orderService = orderService;
         _basketViewModelService = basketViewModelService;
         _logger = logger;
+        _publisher = publisher;
     }
 
     public BasketViewModel BasketModel { get; set; } = new BasketViewModel();
@@ -56,6 +61,18 @@ public class CheckoutModel : PageModel
             await _basketService.SetQuantities(BasketModel.Id, updateModel);
             await _orderService.CreateOrderAsync(BasketModel.Id, new Address("123 Main St.", "Kent", "OH", "United States", "44240"));
             await _basketService.DeleteBasketAsync(BasketModel.Id);
+
+            // Best-effort "one order placed -> one billable unit" hook (plan.md §8). A billing-provider
+            // hiccup must never affect an order that has already been created, so any failure here is
+            // caught and logged rather than allowed to fail checkout.
+            try
+            {
+                await _publisher.Publish(new OrderPlaced(User!.Identity!.Name!));
+            }
+            catch (Exception publishException)
+            {
+                _logger.LogWarning("Skipped order-placed usage notification: {0}", publishException.Message);
+            }
         }
         catch (EmptyBasketOnCheckoutException emptyBasketOnCheckoutException)
         {

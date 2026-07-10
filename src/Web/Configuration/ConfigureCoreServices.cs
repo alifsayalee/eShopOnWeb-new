@@ -25,6 +25,8 @@ public static class ConfigureCoreServices
         services.AddScoped(typeof(IAppLogger<>), typeof(LoggerAdapter<>));
         services.AddTransient<IEmailSender, EmailSender>();
 
+        Infrastructure.ConfigureMaxioServices.AddMaxioBillingServices(configuration, services);
+
         return services;
     }
 }
