@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.eShopWeb.ApplicationCore.Exceptions;
 using Microsoft.eShopWeb.ApplicationCore.Interfaces;
 using Microsoft.eShopWeb.ApplicationCore.Interfaces.Billing;
+using Microsoft.eShopWeb.Web.Features.Subscriptions;
 
 namespace Microsoft.eShopWeb.Web.Pages.Subscriptions;
 
@@ -41,10 +42,15 @@ public class PlansModel : PageModel
             await _subscriptionService.SubscribeAsync(userName, userName, productHandle);
             return RedirectToPage("Mine");
         }
-        catch (Exception ex) when (ex is BillingProviderException or ArgumentException)
+        catch (BillingProviderException ex)
         {
-            // Plans cannot be listed / configured handle doesn't resolve / provider rejects enrollment (UC1) —
-            // surface a friendly message; no enrollment was attempted or it failed cleanly.
+            _logger.LogWarning("Subscribe failed for '{0}' to plan '{1}': {2}", userName, productHandle, ex.Message);
+            ErrorMessage = BillingErrorMessages.For(ex);
+            await LoadPlansAsync();
+            return Page();
+        }
+        catch (ArgumentException ex)
+        {
             _logger.LogWarning("Subscribe failed for '{0}' to plan '{1}': {2}", userName, productHandle, ex.Message);
             ErrorMessage = "We couldn't complete your subscription. Please try again in a moment.";
             await LoadPlansAsync();
@@ -61,7 +67,7 @@ public class PlansModel : PageModel
         catch (BillingProviderException ex)
         {
             _logger.LogWarning("Could not list subscription plans: {0}", ex.Message);
-            ErrorMessage = "Plans are temporarily unavailable. Please try again later.";
+            ErrorMessage = BillingErrorMessages.For(ex);
         }
     }
 

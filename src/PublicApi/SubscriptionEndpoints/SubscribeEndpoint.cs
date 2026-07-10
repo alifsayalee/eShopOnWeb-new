@@ -39,7 +39,7 @@ public class SubscribeEndpoint : IEndpoint<IResult, SubscribeRequest, ISubscript
         }
         catch (BillingProviderException ex)
         {
-            return Results.UnprocessableEntity(ex.Message);
+            return BillingErrorResult.From(ex);
         }
         catch (System.ArgumentException ex)
         {

@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.eShopWeb;
 using Microsoft.eShopWeb.ApplicationCore.Interfaces;
 using Microsoft.eShopWeb.MaxioBillingTestApi.Models;
 
@@ -16,10 +17,12 @@ namespace Microsoft.eShopWeb.MaxioBillingTestApi.Controllers;
 public class MaxioBillingController : ControllerBase
 {
     private readonly IBillingClient _billingClient;
+    private readonly SubscriptionCatalogOptions _catalogOptions;
 
-    public MaxioBillingController(IBillingClient billingClient)
+    public MaxioBillingController(IBillingClient billingClient, SubscriptionCatalogOptions catalogOptions)
     {
         _billingClient = billingClient;
+        _catalogOptions = catalogOptions;
     }
 
     // GET /product_families/{product_family_id}/products.json
@@ -36,7 +39,8 @@ public class MaxioBillingController : ControllerBase
     [HttpPost("customers")]
     public async Task<IActionResult> EnsureCustomer([FromBody] EnsureCustomerRequest request, CancellationToken ct)
     {
-        var customer = await _billingClient.EnsureCustomerAsync(request.Reference, request.Email, request.FirstName, request.LastName, ct);
+        var customer = await _billingClient.EnsureCustomerAsync(
+            request.Customer.Reference, request.Customer.Email, request.Customer.FirstName, request.Customer.LastName, ct);
         return Ok(customer);
     }
 
@@ -60,7 +64,7 @@ public class MaxioBillingController : ControllerBase
     [HttpPost("subscriptions")]
     public async Task<IActionResult> CreateSubscription([FromBody] CreateSubscriptionRequest request, CancellationToken ct)
     {
-        var subscription = await _billingClient.CreateSubscriptionAsync(request.CustomerReference, request.ProductHandle, ct);
+        var subscription = await _billingClient.CreateSubscriptionAsync(request.Subscription.CustomerReference, request.Subscription.ProductHandle, ct);
         return Ok(subscription);
     }
 
@@ -74,9 +78,12 @@ public class MaxioBillingController : ControllerBase
 
     // GET /components/lookup.json?handle={handle}
     [HttpGet("metered-component/verify")]
-    public async Task<IActionResult> VerifyMeteredComponent([FromQuery] string handle, CancellationToken ct)
+    public async Task<IActionResult> VerifyMeteredComponent([FromQuery] string? handle, CancellationToken ct)
     {
-        var isMetered = await _billingClient.IsComponentMeteredAsync(handle, ct);
+        // The exposed route carries no handle segment/param of its own (route-map row has none) -- the
+        // component is fixed from configuration unless a caller explicitly overrides it.
+        var componentHandle = string.IsNullOrEmpty(handle) ? _catalogOptions.MeteredComponentHandle : handle;
+        var isMetered = await _billingClient.IsComponentMeteredAsync(componentHandle, ct);
         return Ok(isMetered);
     }
 
@@ -84,39 +91,42 @@ public class MaxioBillingController : ControllerBase
     [HttpPost("subscriptions/{subscriptionId}/components/{componentId}/usages")]
     public async Task<IActionResult> RecordUsage(int subscriptionId, string componentId, [FromBody] RecordUsageRequest request, CancellationToken ct)
     {
-        var result = await _billingClient.RecordUsageAsync(subscriptionId, componentId, request.Quantity, request.Memo, ct);
+        var result = await _billingClient.RecordUsageAsync(subscriptionId, componentId, request.Usage.Quantity, request.Usage.Memo, ct);
         return Ok(result);
     }
 
     // GET /subscriptions/{subscription_id}/components/{component_id}.json
     [HttpGet("subscriptions/{subscriptionId}/component-balance")]
-    public async Task<IActionResult> GetComponentBalance(int subscriptionId, [FromQuery] string componentHandle, CancellationToken ct)
+    public async Task<IActionResult> GetComponentBalance(int subscriptionId, [FromQuery] string? componentHandle, CancellationToken ct)
     {
-        var balance = await _billingClient.GetComponentBalanceAsync(subscriptionId, componentHandle, ct);
+        // Same "fixed from configuration" shape as the verify route above -- the exposed path has no
+        // component segment/param, so an omitted query value falls back to the configured component.
+        var handle = string.IsNullOrEmpty(componentHandle) ? _catalogOptions.MeteredComponentHandle : componentHandle;
+        var balance = await _billingClient.GetComponentBalanceAsync(subscriptionId, handle, ct);
         return Ok(balance);
     }
 
     // POST /subscriptions/{subscription_id}/migrations/preview.json
     [HttpPost("subscriptions/{subscriptionId}/migrations/preview")]
-    public async Task<IActionResult> PreviewPlanChange(int subscriptionId, [FromBody] PlanChangeRequest request, CancellationToken ct)
+    public async Task<IActionResult> PreviewPlanChange(int subscriptionId, [FromBody] MigrationRequest request, CancellationToken ct)
     {
-        var preview = await _billingClient.PreviewPlanChangeNowAsync(subscriptionId, request.ProductHandle, ct);
+        var preview = await _billingClient.PreviewPlanChangeNowAsync(subscriptionId, request.Migration.ProductHandle, ct);
         return Ok(preview);
     }
 
     // POST /subscriptions/{subscription_id}/migrations.json (preserve_period=true)
     [HttpPost("subscriptions/{subscriptionId}/migrations")]
-    public async Task<IActionResult> CommitPlanChange(int subscriptionId, [FromBody] PlanChangeRequest request, CancellationToken ct)
+    public async Task<IActionResult> CommitPlanChange(int subscriptionId, [FromBody] MigrationRequest request, CancellationToken ct)
     {
-        var subscription = await _billingClient.CommitPlanChangeNowAsync(subscriptionId, request.ProductHandle, ct);
+        var subscription = await _billingClient.CommitPlanChangeNowAsync(subscriptionId, request.Migration.ProductHandle, ct);
         return Ok(subscription);
     }
 
     // PUT /subscriptions/{subscription_id}.json (product_change_delayed=true)
     [HttpPut("subscriptions/{subscriptionId}")]
-    public async Task<IActionResult> SchedulePlanChangeAtRenewal(int subscriptionId, [FromBody] PlanChangeRequest request, CancellationToken ct)
+    public async Task<IActionResult> SchedulePlanChangeAtRenewal(int subscriptionId, [FromBody] UpdateSubscriptionRequest request, CancellationToken ct)
     {
-        var subscription = await _billingClient.SchedulePlanChangeAtRenewalAsync(subscriptionId, request.ProductHandle, ct);
+        var subscription = await _billingClient.SchedulePlanChangeAtRenewalAsync(subscriptionId, request.Subscription.ProductHandle, ct);
         return Ok(subscription);
     }
 
@@ -136,13 +146,14 @@ public class MaxioBillingController : ControllerBase
         return Ok(subscription);
     }
 
-    // DELETE /subscriptions/{subscription_id}.json (immediate) -- CancelSubscriptionAsync's own
-    // `endOfPeriod` argument picks the deferred /delayed_cancel.json path internally when true, so
-    // this single exposed route fronts both variants of the one client method (see route-map case (b)).
+    // DELETE /subscriptions/{subscription_id}.json -- the immediate variant. CancelSubscriptionAsync's
+    // own `endOfPeriod` argument is what would pick the deferred /delayed_cancel.json path internally;
+    // this exposed route always requests the immediate cancellation (route-map case (b): a single
+    // client method unifies both variants, only the immediate-variant route is exposed).
     [HttpDelete("subscriptions/{subscriptionId}")]
-    public async Task<IActionResult> CancelSubscription(int subscriptionId, [FromBody] CancelSubscriptionRequest request, CancellationToken ct)
+    public async Task<IActionResult> CancelSubscription(int subscriptionId, [FromBody] CancelSubscriptionRequest? request, CancellationToken ct)
     {
-        var subscription = await _billingClient.CancelSubscriptionAsync(subscriptionId, request.EndOfPeriod, request.Reason, ct);
+        var subscription = await _billingClient.CancelSubscriptionAsync(subscriptionId, endOfPeriod: false, request?.Subscription?.CancellationMessage, ct);
         return Ok(subscription);
     }
 

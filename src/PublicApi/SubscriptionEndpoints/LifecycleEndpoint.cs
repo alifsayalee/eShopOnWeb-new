@@ -64,9 +64,13 @@ public class LifecycleEndpoint : IEndpoint<IResult, LifecycleRequest, ISubscript
         {
             return Results.NotFound();
         }
-        catch (Exception ex) when (ex is InvalidSubscriptionStateException or BillingProviderException or ArgumentOutOfRangeException)
+        catch (Exception ex) when (ex is InvalidSubscriptionStateException or ArgumentOutOfRangeException)
         {
             return Results.UnprocessableEntity(ex.Message);
+        }
+        catch (BillingProviderException ex)
+        {
+            return BillingErrorResult.From(ex);
         }
     }
 }

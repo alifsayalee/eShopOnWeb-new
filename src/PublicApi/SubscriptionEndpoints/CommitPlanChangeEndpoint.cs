@@ -52,11 +52,15 @@ public class CommitPlanChangeEndpoint : IEndpoint<IResult, CommitPlanChangeReque
         {
             return Results.NotFound();
         }
-        catch (Exception ex) when (ex is InvalidSubscriptionStateException or BillingProviderException)
+        catch (InvalidSubscriptionStateException ex)
         {
             // Covers a stale/tampered/expired preview token — the commit is rejected, never silently
             // applied at a different amount than what was previewed (UC3).
             return Results.UnprocessableEntity(ex.Message);
+        }
+        catch (BillingProviderException ex)
+        {
+            return BillingErrorResult.From(ex);
         }
     }
 }
